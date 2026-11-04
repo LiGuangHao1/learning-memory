@@ -1,0 +1,14 @@
+{
+  "timezone": "Asia/Shanghai",
+  "review_mode": "count",
+  "accuracy_window": 10,
+  "morning_start_hour": 0,
+  "evening_start_hour": 12,
+  "intervals_days": [1, 3, 7, 14, 30, 60, 90],
+  "morning_minutes": 15,
+  "evening_minutes": 25,
+  "morning_task_minutes": 3,
+  "evening_task_minutes": 7,
+  "answer_fraction": 0.6666666667,
+  "fairness_days": 7
+}
