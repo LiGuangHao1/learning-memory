@@ -1,5 +1,5 @@
 """Shared per-subject storage paths; folder names never diagnose subject identity."""
-SUBJECT_TOKENS={'英语':'English','数学':'Math','物理':'Physics','化学':'Chemistry','语文':'Chinese','生物':'Biology','历史':'History','地理':'Geography','政治':'Politics'}
+SUBJECT_TOKENS={'英语':'English','数学':'Math','物理':'Physics','化学':'Chemistry','语文':'Chinese','生物':'Biology','历史':'History','地理':'Geography','政治':'Politics','专题学科':'Focus','电气工程':'ElectricalEngineering'}
 
 
 def subject_folder(root, subject, kind):

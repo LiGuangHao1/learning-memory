@@ -1,0 +1,70 @@
+.mask-slot{display:inline-grid;vertical-align:baseline;position:relative;min-width:1.2em;max-width:100%;text-indent:0;color:#17633a;font-weight:700;font-style:italic;font-family:inherit}
+.mask-answer,.mask-input{grid-area:1/1;font:inherit;color:inherit;letter-spacing:inherit}
+.mask-answer{border:0;padding:0 .12em;background:transparent;cursor:pointer;white-space:pre-wrap;text-align:left;line-height:inherit}
+.mask-slot.covered .mask-answer{color:transparent;background:#d2d4d5;border-radius:2px}
+.mask-input{display:none;width:100%;min-width:1.2em;box-sizing:border-box;border:0;border-bottom:1px solid #17633a;background:#eef2ee;padding:0 .12em;line-height:inherit;outline-offset:2px}
+.mask-slot.editing .mask-answer{visibility:hidden}
+.mask-slot.editing .mask-input{display:block}
+.mask-slot:focus-within{outline:2px solid #6389aa;outline-offset:2px}
+.practice-actions{display:flex;justify-content:flex-end;gap:10px;margin:14px 0}
+.practice-actions button{padding:9px 15px;cursor:pointer}
+.practice-table .mask-slot,.practice-table .student-answer{font-family:Georgia,"Times New Roman",serif;font-size:18px;color:#17633a;font-weight:700;font-style:italic}
+@media print{.practice-actions{display:none}}
+
+.edit-toggle{font:inherit;color:inherit;background:transparent;border:0;padding:0 .1em;cursor:pointer;min-width:1em}
+.mask-slot.editing .mask-answer,.mask-slot.has-attempt .mask-answer{display:none}
+.mask-input{width:2em;max-width:100%}
+.attempt-view{display:none;font:inherit;color:inherit;border:0;border-bottom:1px solid #17633a;background:#eef2ee;padding:0 .12em;cursor:pointer;white-space:pre-wrap;line-height:inherit}
+.mask-slot.has-attempt .attempt-view{display:block}
+.mask-slot.editing .attempt-view{display:none}
+
+.answer-check{font-size:24px;font-weight:700;text-align:center;width:5em}
+
+body{background:#faf6e9;color:#2e302b}
+.error-summary{font-size:16px;line-height:1.85;border-collapse:separate;border-spacing:0;table-layout:fixed;margin:20px 0 32px}
+.error-summary th,.error-summary td{padding:15px 18px;border:0;border-bottom:1px solid #d9d4c5;overflow-wrap:break-word}
+.error-summary th{background:#eee8d8;color:#383c35;font-weight:600}
+.error-summary th:first-child,.error-summary td:first-child{width:48px;text-align:center;white-space:nowrap;padding-left:10px;padding-right:10px}
+.error-summary th:nth-child(2),.error-summary th:nth-child(3){width:21%}
+.error-summary td:nth-child(2),.error-summary td:nth-child(3){font-family:Georgia,"Times New Roman",serif;font-size:17px;line-height:1.7}
+.error-summary tr:nth-child(even){background:#f5f0e2}
+.review-tips{font-size:17px;line-height:1.95;padding-left:1.5em;margin:22px 0 40px}
+.review-tips li{margin:0 0 18px;padding-left:7px;max-width:52em}
+.error-summary strong em,.review-tips strong em{color:#315e47}
+@media(max-width:600px){.error-summary{table-layout:auto;font-size:14px}.error-summary th,.error-summary td{padding:10px 7px}.error-summary td:nth-child(2),.error-summary td:nth-child(3){font-size:15px}}
+
+.practice-table{table-layout:fixed}
+.practice-table th{text-align:left}
+.practice-table th:last-child{width:76px}
+.practice-table .first-error{font-family:Georgia,"Times New Roman",serif;font-size:18px;font-weight:700;font-style:italic;color:#111;white-space:pre-wrap}
+.practice-table td{overflow-wrap:break-word}
+.practice-table .answer-check{width:auto;text-align:center}
+
+table{border-collapse:separate;border-spacing:0}
+table th,table td{border:0;border-bottom:1px solid #d9d4c5}
+table th{background:#eee8d8;color:#383c35}
+table tbody tr:nth-child(odd){background:#f5f0e2}
+table tbody tr:nth-child(even){background:transparent}
+table:not(:has(thead)) tr:nth-child(even){background:#f5f0e2}
+table:not(:has(thead)) tr:nth-child(odd){background:transparent}
+table:not(:has(thead)) tr:first-child{background:#eee8d8}
+.practice-table th{text-align:left}
+
+.format-pass{color:#17633a;font-weight:600}
+.format-fail{color:#b42318;font-weight:600}
+.format-unknown{color:#b58b00;font-weight:600}
+
+.correction-number{font-family:Arial,sans-serif;font-size:.65em;font-style:normal;font-weight:600;color:#666;margin:0 .15em 0 .25em;text-indent:0}
+.practice-table .correction-number-heading{width:3em}
+.correction-number-cell{font-family:Arial,sans-serif;color:#666;text-align:left}
+
+/* User-entered text always stays green, independent of grading. */
+.attempt-view,.mask-input{color:#17633a;border-bottom-color:#17633a}
+
+/* Keep the original editable article visible while reviewing later sections. */
+.letter-body{position:sticky;top:8px;z-index:10;background:#faf6e9;max-height:55vh;overflow:auto;overscroll-behavior:contain;padding:12px 16px;box-sizing:border-box;border:1px solid #d9d4c5;box-shadow:0 2px 8px #0002;scrollbar-gutter:stable}
+@media(max-width:600px){.letter-body{top:0;max-height:48vh;padding:8px}}
+@media print{.letter-body{position:static;max-height:none;overflow:visible;border:0;box-shadow:none;padding:0}}
+
+.letter-anchor{height:1px;margin:0;padding:0}
+@media print{.letter-anchor{display:none}}

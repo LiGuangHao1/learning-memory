@@ -34,3 +34,7 @@ python learning.py scan
 ## 更新代码
 
 若使用Git克隆，先备份学习数据，再执行 `git pull --ff-only`，然后 `python setup_learning.py` 与 `python learning.py stats`。本地规则若自行修改，先提交或保留副本，不强制覆盖。备份不会自动包含Git凭据或`.git`目录。
+
+## 记忆曲线与参考资料
+
+记忆参数存于SQLite及subject/对应学科/学科MemoryModel，方法与来源存于MEMORY_POLICY.md和docs/research。它们随私密备份迁移；恢复后由Codex读取规则继续分析，不需要本地训练器。原论文PDF仅本地参考，不提交公共Git仓库。

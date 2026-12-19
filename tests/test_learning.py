@@ -6,7 +6,9 @@ import sys
 import tempfile
 import unittest
 import zipfile
+from datetime import date, timedelta
 from pathlib import Path
+from unittest.mock import patch
 
 from learning import Ledger, ROOT, digest
 
@@ -50,6 +52,164 @@ class LearningTests(unittest.TestCase):
     def point(self, kid=1):
         return self.l.one('SELECT * FROM knowledge WHERE id=?', (kid,))
 
+    def test_independent_reservations_grades_and_extensions_are_independent(self):
+        from learning import today
+        from review_runtime import count_status
+
+        day = today()
+        independent = '专题学科'
+        for subject, size in [(independent, 31), ('英语', 14), ('数学', 3)]:
+            for i in range(size):
+                self.source(subject, name=f'练习{i}', day=day)
+
+        def runtime(action, subject=None):
+            cmd = [sys.executable, str(ROOT / 'review_runtime.py'), '--root', str(self.root),
+                   action, 'morning']
+            if subject:
+                cmd.extend(['--subject', subject])
+            return json.loads(subprocess.check_output(cmd, encoding='utf-8'))
+
+        def counts(subject=None):
+            status = count_status(self.l.db, 'morning', day, subject)
+            return status['issued_count'], status['completed_count']
+
+        # 两个已排未出的计划各占自己的名额，数学仍与英语共用普通名额。
+        self.assertEqual(runtime('start', independent)['issued_count'], 0)
+        ep, first_e = self.task(day, subject=independent)
+        en, first_en = self.task(day, subject='英语')
+        math, first_math = self.task(day, subject='数学')
+        self.assertEqual([len(p['tasks']) for p in (ep, en, math)], [5, 14, 1])
+
+        with self.assertRaises(ValueError):
+            self.l.issue_window([first_e, first_en])
+        self.assertEqual((counts(independent), counts()), ((0, 0), (0, 0)))
+        for plan in (en, math):
+            for task in plan['tasks']:
+                self.l.issue(task['id'])
+        self.assertEqual(counts(), (15, 0))
+        self.assertEqual(counts(independent), (0, 0))
+        for task in ep['tasks']:
+            self.l.issue(task['id'])
+        self.assertTrue(self.l.issue(first_e)['duplicate'])
+        self.answer(first_e, day)
+        self.answer(first_e, day)
+        self.answer(first_en, day)
+        self.answer(first_math, day)
+        self.assertEqual(counts(independent), (5, 1))
+        self.assertEqual(counts('英语'), (15, 2))
+        self.assertEqual(counts('数学'), (15, 2))
+
+        self.assertEqual(runtime('extend', independent)['limit'], 30)
+        self.assertEqual(runtime('status')['limit'], 15)
+        self.assertEqual(self.l.plan('morning', day, '数学', batch=1)['tasks'], [])
+        extra = self.l.plan('morning', day, independent, batch=1)
+        self.assertEqual(len(extra['tasks']), 25)
+        self.l.publish(extra['id'], [
+            {'task_id': t['id'], 'prompt': '额外练习', 'solution': '测试答案',
+             'verified': True, 'verification': '隔离测试', 'transfer': False}
+            for t in extra['tasks']
+        ])
+        for t in extra['tasks']:
+            self.l.issue(t['id'])
+        self.assertEqual(counts(independent), (30, 1))
+        self.assertEqual(runtime('extend')['limit'], 30)
+        self.assertEqual(len(self.l.plan('morning', day, '数学', batch=2)['tasks']), 2)
+        self.assertEqual(self.l.plan('morning', day, independent, batch=2)['tasks'], [])
+
+        # 旧行可能缺 subject；已有计划可用来恢复归属，重启后已出题仍按科计数。
+        with self.l.db:
+            self.l.db.execute('UPDATE review_items SET subject=NULL WHERE task_id=?', (first_e,))
+        self.l.db.close()
+        self.l = Ledger(self.root)
+        self.assertEqual(self.l.plan('morning', day, independent)['id'], ep['id'])
+        self.assertEqual(self.l.plan('morning', day, '英语')['id'], en['id'])
+        self.assertEqual(counts(independent), (30, 1))
+        self.assertEqual(counts(), (15, 2))
+        self.assertEqual(runtime('status', independent)['issued_count'], 30)
+        self.assertEqual(runtime('status')['issued_count'], 15)
+        self.assertEqual(count_status(self.l.db, 'evening', day, independent)['issued_count'], 0)
+
+    def test_independent_evening_milestone_is_five(self):
+        from learning import today
+        from review_runtime import count_status
+
+        day = today()
+        for i in range(6):
+            self.source('专题学科', name=f'晚间练习{i}', day=day)
+        plan, _ = self.task(day, slot='evening', subject='专题学科')
+        self.assertEqual(len(plan['tasks']), 5)
+        for task in plan['tasks']:
+            self.l.issue(task['id'])
+        for task in plan['tasks'][:-1]:
+            self.answer(task['id'], day)
+        before = count_status(self.l.db, 'evening', day, '专题学科')
+        self.assertFalse(before['can_issue'])
+        self.assertEqual((before['completed_count'], before['message']), (4, ''))
+        self.answer(plan['tasks'][-1]['id'], day)
+        milestone = count_status(self.l.db, 'evening', day, '专题学科')
+        self.assertEqual((milestone['target'], milestone['completed_count']), (5, 5))
+        self.assertIn('5个知识点', milestone['message'])
+        self.assertEqual(self.l.plan('evening', day, '专题学科', batch=1)['tasks'], [])
+        for slot, target in [('morning', 15), ('evening', 20)]:
+            english = count_status(self.l.db, slot, day, '英语')
+            self.assertEqual((english['target'], english['issued_count']), (target, 0))
+
+    def test_lower_independent_quota_preserves_issued_tasks_and_defers_unanswered(self):
+        from learning import today
+        from review_runtime import DEFAULT_TARGETS, DEFAULT_INDEPENDENT_SUBJECT, count_status
+
+        day = today()
+        for i in range(11):
+            self.source(DEFAULT_INDEPENDENT_SUBJECT, name=f'旧计划知识点{i}', day=day)
+        with patch.dict(DEFAULT_TARGETS[DEFAULT_INDEPENDENT_SUBJECT], evening=15):
+            old, _ = self.task(day, 'evening', subject=DEFAULT_INDEPENDENT_SUBJECT)
+            ids = [t['id'] for t in old['tasks']]
+            self.l.issue_window(ids[:10])
+
+        self.assertEqual(self.l.plan('evening', day, DEFAULT_INDEPENDENT_SUBJECT)['id'], old['id'])
+        self.assertTrue(all(q['duplicate'] for q in self.l.issue_window(ids[:10])))
+        with self.assertRaises(ValueError):
+            self.l.issue_window(ids[9:])
+        self.answer(ids[0], day)
+        status = count_status(self.l.db, 'evening', day, DEFAULT_INDEPENDENT_SUBJECT)
+        self.assertEqual((status['target'], status['issued_count'], status['completed_count']), (5, 10, 1))
+        self.assertFalse(status['can_issue'])
+        self.assertEqual(self.l.plan('evening', day, DEFAULT_INDEPENDENT_SUBJECT, batch=1)['tasks'], [])
+
+        tomorrow = (date.fromisoformat(day) + timedelta(days=1)).isoformat()
+        new = self.l.plan('morning', tomorrow, DEFAULT_INDEPENDENT_SUBJECT)
+        pending = old['tasks'][1:]
+        self.assertTrue(all(t['status'] == 'deferred' for t in self.l.get_plan(old['id'])['tasks'][1:]))
+        self.assertTrue(all(self.point(t['knowledge_id'])['next_due'] == day for t in pending))
+        self.assertEqual(len(self.l.rows('SELECT id FROM attempts')), 1)
+        new_points = {t['knowledge_id'] for t in new['tasks']}
+        self.assertEqual(len(new_points), 5)
+        self.assertTrue(new_points.intersection(t['knowledge_id'] for t in pending))
+
+    def test_default_plan_leaves_independent_candidates_for_explicit_start(self):
+        from learning import today
+
+        day = today()
+        self.source('专题学科', day=day)
+        self.assertEqual(self.l.plan('evening', day)['tasks'], [])
+        self.assertEqual(len(self.l.plan('evening', day, '专题学科')['tasks']), 1)
+
+    def test_old_automatic_independent_plan_resumes_under_its_own_subject(self):
+        from learning import today
+
+        day = today()
+        self.source('专题学科', day=day)
+        self.source('英语', day=day)
+        independent, question = self.task(day, slot='evening', subject='专题学科')
+        with self.l.db:
+            self.l.db.execute("UPDATE plans SET slot='evening' WHERE id=?", (independent['id'],))
+        ordinary = self.l.plan('evening', day)
+        self.assertEqual(ordinary['subject'], '英语')
+        self.assertEqual(self.l.plan('evening', day)['id'], ordinary['id'])
+        resumed = self.l.plan('evening', day, '专题学科')
+        self.assertEqual(resumed['id'], independent['id'])
+        self.assertEqual(resumed['tasks'][0]['id'], question)
+
     def test_count_issue_grade_idempotency_and_hard_cap(self):
         from learning import today
         from review_runtime import count_status
@@ -59,18 +219,18 @@ class LearningTests(unittest.TestCase):
         def publish(p):
             self.l.publish(p['id'],[{'task_id':t['id'],'prompt':'独立解释定义。','solution':'定义正确。','verified':True,'verification':'隔离演示','transfer':False} for t in p['tasks']])
         p=self.l.plan('morning',day)
-        self.assertEqual(len(p['tasks']),10)
+        self.assertEqual(len(p['tasks']),15)
         publish(p)
         for t in p['tasks']:
             self.l.issue(t['id']); self.l.issue(t['id'])
             self.answer(t['id'],day,'fail'); self.answer(t['id'],day,'fail')
         status=count_status(self.l.db,'morning',day)
-        self.assertEqual((status['issued_count'],status['completed_count']),(10,10))
+        self.assertEqual((status['issued_count'],status['completed_count']),(15,15))
         self.assertFalse(status['can_issue'])
         with self.l.db:
             self.l.db.execute("UPDATE review_rounds SET extended=1 WHERE day=? AND slot='morning'",(day,))
         extra=self.l.plan('morning',day,batch=1)
-        self.assertEqual(len(extra['tasks']),20)
+        self.assertEqual(len(extra['tasks']),15)
         publish(extra)
         for t in extra['tasks']:
             self.l.issue(t['id']);self.answer(t['id'],day)
@@ -358,6 +518,36 @@ class LearningTests(unittest.TestCase):
         self.answer(other, '2026-01-01')
         self.assertEqual(self.point(2)['interval_days'], 1)
 
+    def test_backdated_feedback_keeps_new_next_day_test_independent(self):
+        self.source(name='点一')
+        self.source(name='点二')
+        self.source(name='点三')
+        p, tid = self.task('2026-01-01')
+        other = p['tasks'][1]['id']
+        self.answer(tid, '2026-01-01')
+        self.answer(other, '2026-01-02')
+        args = [sys.executable, str(ROOT/'learning.py'), '--root', str(self.root),
+                'reveal', str(p['id']), '--date', '2026-01-01']
+        shown = json.loads(subprocess.check_output(args))
+        self.assertEqual([row['id'] for row in shown], [tid])
+        rows = self.l.rows('SELECT revealed_on FROM tasks WHERE plan_id=? ORDER BY id', (p['id'],))
+        self.assertEqual([row['revealed_on'] for row in rows], ['2026-01-01', None, None])
+        self.l.reveal(p['id'])
+        self.assertEqual(self.l.one('SELECT revealed_on FROM tasks WHERE id=?', (tid,))['revealed_on'], '2026-01-01')
+        next_plan, _ = self.task('2026-01-02')
+        retest = next(t['id'] for t in next_plan['tasks'] if t['knowledge_id'] == 1)
+        self.assertEqual(self.answer(retest, '2026-01-02')[0]['result'], 'independent_pass')
+
+    def test_backdated_feedback_requires_matching_graded_work(self):
+        self.source()
+        p, tid = self.task('2026-01-01')
+        self.answer(tid, '2026-01-01')
+        for day, all_tasks in [('2025-12-31',False), ('2026-01-02',False),
+                               ('9999-12-31',False), ('2026-01-01',True)]:
+            with self.subTest(day=day, all_tasks=all_tasks), self.assertRaises(ValueError):
+                self.l.reveal(p['id'], all_tasks=all_tasks, day=day)
+        self.assertIsNone(self.l.one('SELECT revealed_on FROM tasks WHERE id=?', (tid,))['revealed_on'])
+
     def test_daily_advance_limit_even_with_duplicate_tasks(self):
         self.source()
         p, tid = self.task('2026-01-01')
@@ -380,15 +570,15 @@ class LearningTests(unittest.TestCase):
         self.assertEqual([t['knowledge_id'] for t in p['tasks'][:2]], [6, 7])
 
     def test_unfinished_budget_and_rollover(self):
-        for i in range(12):
+        for i in range(17):
             self.source(name=f'点{i}')
         morning = self.l.plan('morning', '2026-01-01')
         evening = self.l.plan('evening', '2026-01-01')
-        self.assertEqual(len(morning['tasks']), 10)
+        self.assertEqual(len(morning['tasks']), 15)
         self.assertEqual(len(evening['tasks']), 2)
         self.assertTrue(all(t['feedback_minutes'] > 0 for t in morning['tasks'] + evening['tasks']))
-        self.assertEqual(len({t['knowledge_id'] for t in morning['tasks'] + evening['tasks']}), 12)
-        self.assertEqual(evening['backlog'], 10)
+        self.assertEqual(len({t['knowledge_id'] for t in morning['tasks'] + evening['tasks']}), 17)
+        self.assertEqual(evening['backlog'], 15)
         p, tid = self.task('2026-01-01')
         self.l.grade({'answers': [{'task_id': tid, 'result': 'not_done'}]}, '2026-01-01')
         self.assertRaises(ValueError, self.l.grade, {}, '2026-01-01')

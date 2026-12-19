@@ -15,6 +15,7 @@ venv/
 /inbox/**
 !/inbox/README.md
 /subject/*/*WeakPoints/**
+/subject/*/学习日志/**
 /subject/*/*reviewreport/**
 /subject/*/*AlreadyDone/**
 /EnglishWeakPoints/
@@ -26,3 +27,7 @@ venv/
 *.pdf
 .DS_Store
 Thumbs.db
+
+# Personal forgetting-curve estimates and fitted parameters
+/subject/*/*MemoryModel/**
+/电气工程知识点提示词/

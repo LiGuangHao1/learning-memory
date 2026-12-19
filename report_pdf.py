@@ -7,7 +7,7 @@ import re
 import math
 from datetime import date, timedelta
 from pathlib import Path
-from subject_paths import subject_folder
+from subject_paths import SUBJECT_TOKENS, subject_folder
 
 from mastery import STATES as REPORT_CATEGORIES, summarize, apply_manual
 
@@ -133,11 +133,10 @@ def create_reports(ledger, through, subjects=None):
     from learning import today
     if date.fromisoformat(through) > date.fromisoformat(today()):
         raise ValueError('不能生成未来日期的已完成学习报告')
-    mapping={'英语':'English','数学':'Math','物理':'Physics','化学':'Chemistry','语文':'Chinese','生物':'Biology','历史':'History','地理':'Geography','政治':'Politics'}
     selected=subjects or sorted({s['subject'] for s in ledger.stats(through)} | {r['subject'] for r in ledger.rows('SELECT DISTINCT subject FROM review_items WHERE subject IS NOT NULL')})
     paths=[]
     for subject in selected:
-        token=mapping.get(subject,subject)
+        token=SUBJECT_TOKENS.get(subject,subject)
         if any(c in token for c in '<>:"/\\|?*') or token in ('.','..'):
             raise ValueError('科目名称不能用作报告路径，请先配置安全名称')
         folder=subject_folder(ledger.root,subject,'reviewreport')

@@ -27,7 +27,7 @@ class RuntimeTests(unittest.TestCase):
             shutil.copy(ROOT / 'config.json', Path(root) / 'config.json')
             l = Ledger(root)
             try:
-                for slot,target in [('morning',10),('evening',20)]:
+                for slot,target in [('morning',15),('evening',20)]:
                     self.assertEqual(count_status(l.db,slot,'2026-11-02')['message'],'')
                     for i in range(target):
                         l.db.execute('INSERT INTO review_items(day,slot,task_id,knowledge_id,completed) VALUES(?,?,?,?,1)',('2026-11-02',slot,i,i))

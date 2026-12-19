@@ -1,4 +1,4 @@
-"""Cross-process CLI lock and shared question-count review sessions (standard library)."""
+"""Cross-process CLI lock and per-round review quotas (standard library)."""
 import argparse
 import json
 import os
@@ -7,6 +7,26 @@ import sys
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+
+from subject_paths import SUBJECT_TOKENS
+
+DEFAULT_INDEPENDENT_SUBJECT = '专题学科'
+DEFAULT_TARGETS = {
+    '常规': {'morning': 15, 'evening': 20},
+    DEFAULT_INDEPENDENT_SUBJECT: {'morning': 5, 'evening': 5},
+}
+
+# Keep the subject saved at issue time. Resolve missing legacy subjects from
+# their plan, knowledge point, or archived ID. Unattributed items stay regular.
+_SCOPED_ITEMS = '''
+    FROM review_items r
+    LEFT JOIN tasks t ON t.id=r.task_id AND t.knowledge_id=r.knowledge_id
+    LEFT JOIN plans p ON p.id=t.plan_id AND p.day=r.day
+    LEFT JOIN knowledge k ON k.id=r.knowledge_id
+    LEFT JOIN retired_ids d ON d.id=r.knowledge_id
+    WHERE r.day=? AND r.slot=?
+      AND (COALESCE(NULLIF(r.subject,''),NULLIF(p.subject,''),NULLIF(k.subject,''),d.subject,'')=?)=?
+'''
 
 
 @contextmanager
@@ -58,24 +78,47 @@ def resolve_slot(root, slot='auto', now=None):
     return 'morning' if start <= hour < end else 'evening'
 
 
-def count_status(db, slot, day):
-    row = db.execute('SELECT extended FROM review_rounds WHERE day=? AND slot=?', (day, slot)).fetchone()
+def independent_subject(config):
+    subject = config.get('independent_subject', DEFAULT_INDEPENDENT_SUBJECT)
+    if not isinstance(subject, str) or not subject.strip() or subject != subject.strip() or subject == '常规' or ':' in subject:
+        raise ValueError('independent_subject 必须为有效科目名')
+    return subject
+
+
+def round_key(slot, subject=None, independent=DEFAULT_INDEPENDENT_SUBJECT):
+    """Keep legacy round keys for the regular quota; independent has its own extension."""
+    return f'{slot}:{SUBJECT_TOKENS.get(independent, independent)}' if subject == independent else slot
+
+
+def issued_knowledge_ids(db, slot, day, subject=None, independent=DEFAULT_INDEPENDENT_SUBJECT):
+    rows = db.execute('SELECT r.knowledge_id ' + _SCOPED_ITEMS,
+                      (day, slot, independent, subject == independent))
+    return {row[0] for row in rows}
+
+
+def count_status(db, slot, day, subject=None, independent=DEFAULT_INDEPENDENT_SUBJECT):
+    row = db.execute('SELECT extended FROM review_rounds WHERE day=? AND slot=?',
+                     (day, round_key(slot, subject, independent))).fetchone()
     extended = bool(row[0]) if row else False
-    issued, completed = db.execute('SELECT COUNT(*),COALESCE(SUM(completed),0) FROM review_items WHERE day=? AND slot=?', (day, slot)).fetchone()
-    target = 10 if slot == 'morning' else 20
+    issued, completed = db.execute('SELECT COUNT(*), COALESCE(SUM(r.completed),0) ' + _SCOPED_ITEMS,
+                                   (day, slot, independent, subject == independent)).fetchone()
+    scope = independent if subject == independent else '常规'
+    quota = DEFAULT_INDEPENDENT_SUBJECT if subject == independent else '常规'
+    target = DEFAULT_TARGETS[quota][slot]
     limit = 30 if extended else target
     message = ('本轮复习已达30道，请间隔复习。' if completed >= 30 else
                (f'本轮{"早间" if slot == "morning" else "晚间"}已复习{target}个知识点' if completed == target else ''))
     return {'mode': 'count', 'day': day, 'slot': slot, 'extended': extended,
+            'quota_scope': scope,
             'target': target, 'limit': limit, 'issued_count': issued, 'completed_count': completed,
             'can_issue': issued < limit, 'message': message}
 
 
-def session_status(root, slot):
+def session_status(root, slot, subject=None):
     from learning import Ledger, today
     ledger = Ledger(root)
     try:
-        return count_status(ledger.db, slot, today())
+        return count_status(ledger.db, slot, today(), subject, ledger.independent_subject)
     finally:
         ledger.db.close()
 
@@ -85,6 +128,7 @@ def main():
     parser.add_argument('--root', type=Path, default=Path(__file__).resolve().parent)
     parser.add_argument('action', choices=['start', 'status', 'extend', 'resolve'])
     parser.add_argument('slot', nargs='?', default='auto', choices=['auto', 'morning', 'evening'])
+    parser.add_argument('--subject', help='台账科目名，匹配 independent_subject 时使用独立题量')
     args = parser.parse_args()
     args.slot = resolve_slot(args.root, args.slot)
     if args.action == 'resolve':
@@ -96,14 +140,15 @@ def main():
         try:
             day = today()
             if args.action in ('start', 'extend'):
-                status = count_status(ledger.db, args.slot, day)
+                status = count_status(ledger.db, args.slot, day, args.subject, ledger.independent_subject)
                 if args.action == 'extend' and status['issued_count'] >= 30:
                     raise ValueError('本轮复习已达30道，请间隔复习。')
+                key = round_key(args.slot, args.subject, ledger.independent_subject)
                 with ledger.db:
-                    ledger.db.execute('INSERT OR IGNORE INTO review_rounds(day,slot) VALUES(?,?)', (day,args.slot))
+                    ledger.db.execute('INSERT OR IGNORE INTO review_rounds(day,slot) VALUES(?,?)', (day,key))
                     if args.action == 'extend':
-                        ledger.db.execute('UPDATE review_rounds SET extended=1 WHERE day=? AND slot=?', (day,args.slot))
-            print(json.dumps(count_status(ledger.db, args.slot, day), ensure_ascii=False, indent=2))
+                        ledger.db.execute('UPDATE review_rounds SET extended=1 WHERE day=? AND slot=?', (day,key))
+            print(json.dumps(count_status(ledger.db, args.slot, day, args.subject, ledger.independent_subject), ensure_ascii=False, indent=2))
         finally:
             ledger.db.close()
 

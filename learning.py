@@ -14,7 +14,8 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
-from subject_paths import subject_folder, intake_folders
+from subject_paths import SUBJECT_TOKENS, subject_folder, intake_folders
+from review_runtime import independent_subject, count_status, issued_knowledge_ids, round_key
 from mastery import STATES, summarize, apply_manual
 RESULTS = ('independent_pass', 'hinted_pass', 'partial', 'fail', 'correction', 'unverified')
 
@@ -83,6 +84,11 @@ CREATE TABLE IF NOT EXISTS attempts(
  feedback TEXT NOT NULL, hint INTEGER NOT NULL, transfer INTEGER NOT NULL,
  gap_days INTEGER NOT NULL, advanced INTEGER NOT NULL, created_on TEXT NOT NULL,
  UNIQUE(task_id,day));
+CREATE TABLE IF NOT EXISTS memory_models(
+ subject TEXT PRIMARY KEY, updated_on TEXT NOT NULL, history_hash TEXT NOT NULL, model_json TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS memory_states(
+ knowledge_id INTEGER PRIMARY KEY REFERENCES knowledge(id), subject TEXT NOT NULL,
+ updated_on TEXT NOT NULL, state_json TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS label_changes(
  id INTEGER PRIMARY KEY, knowledge_id INTEGER NOT NULL REFERENCES knowledge(id),
  day TEXT NOT NULL, slot TEXT NOT NULL, label TEXT, reason TEXT NOT NULL,
@@ -99,6 +105,9 @@ class Ledger:
         for folder in ('data', 'work', 'reports', 'papers', 'backups', 'inbox'):
             (self.root / folder).mkdir(exist_ok=True)
         self.config = json.loads((self.root / 'config.json').read_text(encoding='utf-8'))
+        from memory_model import settings
+        settings(self.config)
+        self.independent_subject = independent_subject(self.config)
         intervals = self.config['intervals_days']
         require(intervals and all(type(x) is int and x > 0 for x in intervals)
                 and intervals == sorted(set(intervals)) and intervals[0] == 1,
@@ -168,7 +177,6 @@ class Ledger:
 
     def relocate_subject_paths(self):
         updates=[]
-        from subject_paths import SUBJECT_TOKENS
         with self.transaction():
             for token in SUBJECT_TOKENS.values():
                 old=self.root/(token+'WeakPoints');new=self.root/'subject'/token/(token+'WeakPoints')
@@ -337,19 +345,32 @@ class Ledger:
         require(lookahead in (0, 1, 2), '提前窗口只能为0、1或2天')
         cutoff = (date.fromisoformat(day) + timedelta(days=lookahead)).isoformat()
         base_slot = slot
-        if subject_filter or batch:
-            slot = f'{slot}:{subject_filter or chr(42)}:{batch}'
+        general_slot = f'{slot}:*:{batch}' if batch else slot
+        slot = f'{slot}:{subject_filter}:{batch}' if subject_filter else general_slot
         existing = self.one('SELECT * FROM plans WHERE day=? AND slot=?', (day, slot))
+        # A plan created by the old automatic picker may belong to independent engineering.
+        # Keep its task IDs available for resumption through the independent entry point.
+        if not subject_filter and existing and existing['subject'] == self.independent_subject:
+            slot = general_slot + ':default'
+            existing = self.one('SELECT * FROM plans WHERE day=? AND slot=?', (day, slot))
+        elif subject_filter == self.independent_subject and not existing:
+            existing = self.one('SELECT * FROM plans WHERE day=? AND slot=? AND subject=?',
+                                (day, general_slot, self.independent_subject))
         if existing:
             return self.get_plan(existing['id'])
+        scope_operator = 'IS' if subject_filter == self.independent_subject else 'IS NOT'
         # 前一天未交的任务顺延重排，旧题保留为 deferred；没有任何错误测试记录。
         with self.transaction():
-            self.db.execute("UPDATE tasks SET status='deferred' WHERE status='pending' AND plan_id IN (SELECT id FROM plans WHERE day<?)", (day,))
+            self.db.execute(f"""UPDATE tasks SET status='deferred' WHERE status='pending'
+                AND plan_id IN (SELECT id FROM plans WHERE day<? AND subject {scope_operator} ?)""",
+                (day, self.independent_subject))
         # 已在未完成计划中的点不会重复占用新时段；仍计入积压。
-        due = self.rows('''SELECT k.* FROM knowledge k WHERE archived_on IS NULL AND next_due<=? AND NOT EXISTS(
+        due = self.rows(f'''SELECT k.* FROM knowledge k WHERE k.subject {scope_operator} ?
+            AND archived_on IS NULL AND next_due<=? AND NOT EXISTS(
             SELECT 1 FROM tasks t JOIN plans p ON p.id=t.plan_id WHERE t.knowledge_id=k.id
-            AND t.status='pending' AND p.day<=?)''', (cutoff, day))
-        all_due = self.one('SELECT COUNT(*) n FROM knowledge WHERE archived_on IS NULL AND next_due<=?', (day,))['n']
+            AND t.status='pending' AND p.day<=?)''', (self.independent_subject, cutoff, day))
+        all_due = self.one(f'''SELECT COUNT(*) n FROM knowledge WHERE subject {scope_operator} ?
+            AND archived_on IS NULL AND next_due<=?''', (self.independent_subject, day))['n']
         grouped = {}
         for k in due:
             if subject_filter and k['subject'] != subject_filter:
@@ -368,14 +389,13 @@ class Ledger:
                         min(k['next_due'] for k in points), served['served'] or '', s)
             subject = min(grouped, key=subject_rank)
             selected = sorted(grouped[subject], key=lambda k: (0 if k['next_due'] <= day else 1, 0 if k['status'] == STATES[1] else 1, k['next_due'], k['id']))
-        from review_runtime import count_status
-        counting = count_status(self.db, base_slot, day)
-        reserved = self.one('''SELECT COUNT(*) n FROM tasks t JOIN plans p ON p.id=t.plan_id
-            WHERE p.day=? AND (p.slot=? OR p.slot LIKE ?) AND t.status='pending'
+        counting = count_status(self.db, base_slot, day, subject_filter, self.independent_subject)
+        reserved = self.one(f'''SELECT COUNT(*) n FROM tasks t JOIN plans p ON p.id=t.plan_id
+            WHERE p.day=? AND (p.slot=? OR p.slot LIKE ?) AND p.subject {scope_operator} ? AND t.status='pending'
             AND NOT EXISTS(SELECT 1 FROM review_items r WHERE r.day=? AND r.slot=? AND r.task_id=t.id)''',
-            (day, base_slot, base_slot + ':%', day, base_slot))['n']
+            (day, base_slot, base_slot + ':%', self.independent_subject, day, base_slot))['n']
         capacity = max(0, counting['limit'] - counting['issued_count'] - reserved)
-        seen = {r['knowledge_id'] for r in self.rows('SELECT knowledge_id FROM review_items WHERE day=? AND slot=?', (day, base_slot))}
+        seen = issued_knowledge_ids(self.db, base_slot, day, subject_filter, self.independent_subject)
         selected = [k for k in selected if k['id'] not in seen]
         budget = 0  # legacy column; counting mode does not use minute budgets
         a, f = self._estimate(subject, base_slot)
@@ -391,24 +411,37 @@ class Ledger:
         return self.get_plan(pid)
 
     def issue(self, task_id):
+        return self.issue_window([task_id])[0]
+
+    def issue_window(self, task_ids):
+        require(1 <= len(task_ids) <= 10 and len(set(task_ids)) == len(task_ids), '每窗须有1至10个不同任务')
+        with self.transaction():
+            if len(task_ids) > 1:
+                placeholders = ','.join('?' for _ in task_ids)
+                scopes = self.rows(f'''SELECT DISTINCT (p.subject IS ?) AS independent
+                    FROM tasks t JOIN plans p ON p.id=t.plan_id WHERE t.id IN ({placeholders})''',
+                    (self.independent_subject, *task_ids))
+                require(len(scopes) <= 1, '独立轮次需单独发题，请按轮次分别提交窗口')
+            return [self._issue_task(task_id) for task_id in task_ids]
+
+    def _issue_task(self, task_id):
         """Reserve a displayed question under the same CLI process lock as grading."""
-        from review_runtime import count_status
         t = self.one('SELECT t.*,p.day,p.slot,p.subject FROM tasks t JOIN plans p ON p.id=t.plan_id WHERE t.id=?', (task_id,))
         require(t and t['prompt'], '题目不存在或未发布')
         require(self.one('SELECT archived_on FROM knowledge WHERE id=?',(t['knowledge_id'],))['archived_on'] is None,'该知识点已完全掌握，停止出题')
         day, slot = t['day'], t['slot'].split(':')[0]
         require(day == today(), '旧日计划须按当天重排，不能计入旧轮次')
         prior = self.one('SELECT * FROM review_items WHERE day=? AND slot=? AND task_id=?', (day, slot, task_id))
-        status = count_status(self.db, slot, day)
         if prior:
             require(not prior['completed'], '题目已完成，不重复展示或计数')
             return {'task_id': task_id, 'duplicate': True, 'prompt': t['prompt']}
+        status = count_status(self.db, slot, day, t['subject'], self.independent_subject)
         require(status['can_issue'], status['message'] or '本轮已达到默认题量，明确继续后才可追加')
         require(t['status'] == 'pending', '题目已完成或已顺延')
-        require(not self.one('SELECT task_id FROM review_items WHERE day=? AND slot=? AND knowledge_id=?', (day, slot, t['knowledge_id'])), '同轮同知识点已出题，不重复计数')
-        with self.transaction():
-            self.db.execute('INSERT OR IGNORE INTO review_rounds(day,slot) VALUES(?,?)', (day,slot))
-            self.db.execute('INSERT INTO review_items(day,slot,task_id,knowledge_id,subject) VALUES(?,?,?,?,?)', (day,slot,task_id,t['knowledge_id'],t['subject']))
+        require(t['knowledge_id'] not in issued_knowledge_ids(self.db, slot, day, t['subject'], self.independent_subject),
+                '同轮同知识点已出题，不重复计数')
+        self.db.execute('INSERT OR IGNORE INTO review_rounds(day,slot) VALUES(?,?)', (day,round_key(slot,t['subject'],self.independent_subject)))
+        self.db.execute('INSERT INTO review_items(day,slot,task_id,knowledge_id,subject) VALUES(?,?,?,?,?)', (day,slot,task_id,t['knowledge_id'],t['subject']))
         return {'task_id': task_id, 'knowledge_id': t['knowledge_id'], 'prompt': t['prompt']}
 
     def get_plan(self, pid):
@@ -464,6 +497,7 @@ class Ledger:
         day = valid_date(day or today())
         require(payload.get('answers'), '没有答案或结果，保持待完成；不能推测成绩')
         report = []
+        memory_ids=set();memory_subjects=set()
         with self.transaction():
             for entry in payload['answers']:
                 t = self.one('SELECT t.*,p.day plan_day FROM tasks t JOIN plans p ON p.id=t.plan_id WHERE t.id=?', (entry['task_id'],))
@@ -503,6 +537,8 @@ class Ledger:
                 self.db.execute("UPDATE tasks SET status='completed' WHERE id=?", (t['id'],))
                 self.db.execute('UPDATE review_items SET completed=1,result=?,knowledge_name=?,feedback=?,transfer=? WHERE task_id=?', (result,k['name'],entry['feedback'],t['transfer'],t['id']))
                 self._rebuild(k['id'])
+                if result in ('independent_pass','hinted_pass','partial','fail'):
+                    memory_ids.add(k['id']);memory_subjects.add(k['subject'])
                 for field in ('actual_answer', 'actual_feedback'):
                     if entry.get(field) is not None:
                         require(isinstance(entry[field], (float, int)) and math.isfinite(entry[field]) and entry[field] > 0, '实际耗时必须为正数分钟')
@@ -514,10 +550,33 @@ class Ledger:
                 if updated['archive_ready_on']:
                     report[-1]['archive_pending']=True
                     report[-1]['message']='90天复测通过，停止复习；下一轮开始时导出归档，完整历史保留。'
+            if memory_ids and self.config.get('memory_model',{}).get('enabled',True):
+                report[0]['memory_update_required']={'subjects':sorted(memory_subjects),'knowledge_ids':sorted(memory_ids),
+                    'message':'轮末入账完成后由Codex读取memory-context分析曲线，再提交memory-apply；本地不自动拟合。'}
             self.audit('grade', report)
         path = self.root / 'reports' / f'grade-{day}-{self.db.execute("SELECT MAX(id) FROM audit").fetchone()[0]}.md'
         path.write_text('# 批改与排期报告\n\n```json\n' + dumps(report) + '\n```\n', encoding='utf-8')
         return report
+
+    def _export_memory(self, subjects, result):
+        from memory_service import export
+        try:result['memory_files']=export(self,subjects)
+        except OSError as exc:result['memory_export_warning']='曲线参数已保存，但摘要文件导出失败：'+str(exc)
+
+    def memory_context(self,subject,kids=None):
+        from memory_service import context
+        return context(self,subject,today(),kids)
+
+    def apply_memory(self,payload):
+        from memory_service import apply
+        with self.transaction():
+            result=apply(self,payload,today())
+        self._export_memory([payload['subject']],result)
+        return result
+
+    def memory_status(self,subject=None,kid=None,day=None):
+        from memory_service import status
+        return status(self,valid_date(day or today()),subject,kid)
 
     def _rebuild(self, kid):
         k=self.one('SELECT * FROM knowledge WHERE id=?',(kid,))
@@ -541,7 +600,6 @@ class Ledger:
         return {'subjects':self.stats(),'accuracy_window':self.config.get('accuracy_window',10)}
 
     def archive_due(self):
-        mapping={'英语':'English','数学':'Math','物理':'Physics','化学':'Chemistry','语文':'Chinese','生物':'Biology','历史':'History','地理':'Geography','政治':'Politics'}
         exported=[]
         # A corrected grade may revoke an earlier archival decision; keep its historical export.
         for k in self.rows('SELECT * FROM knowledge WHERE archived_on IS NULL AND archive_path IS NOT NULL'):
@@ -557,7 +615,7 @@ class Ledger:
                 self.db.execute('UPDATE knowledge SET archive_path=NULL WHERE id=?',(k['id'],))
                 self.audit('withdraw_archive',{'knowledge_id':k['id'],'path':str(target)})
         for k in self.rows('SELECT * FROM knowledge WHERE archived_on IS NOT NULL AND archive_path IS NULL ORDER BY id'):
-            token=mapping.get(k['subject'],k['subject'])
+            token=SUBJECT_TOKENS.get(k['subject'],k['subject'])
             require(token and not any(c in token for c in '<>:"/\\|?*') and token not in ('.','..'),'无效归档科目目录名')
             folder=subject_folder(self.root,k['subject'],'AlreadyDone');folder.mkdir(parents=True,exist_ok=True)
             base=folder/f"K{k['id']:04d}"
@@ -630,13 +688,24 @@ class Ledger:
         self.archive_due()
         return self.one('SELECT * FROM knowledge WHERE id=?', (a['knowledge_id'],))
 
-    def reveal(self, pid, all_tasks=False):
-        self.get_plan(pid)
+    def reveal(self, pid, all_tasks=False, day=None):
+        plan = self.get_plan(pid)
+        current_day = today()
+        reveal_day = current_day
         clause = '' if all_tasks else " AND status='completed'"
+        params = (pid,)
+        if day is not None:
+            require(not all_tasks, '补记讲评日期只适用于已批题目')
+            reveal_day = valid_date(day)
+            require(plan['day'] <= reveal_day <= current_day, '讲评日期须在计划日期和今天之间')
+            clause += ' AND EXISTS (SELECT 1 FROM attempts a WHERE a.task_id=tasks.id AND a.day=?)'
+            params = (pid, reveal_day)
         with self.transaction():
-            self.db.execute('UPDATE tasks SET revealed_on=COALESCE(revealed_on,?) WHERE plan_id=?' + clause, (today(), pid))
-            self.audit('reveal', {'plan_id': pid, 'all_tasks': all_tasks})
-        return self.rows('SELECT id,knowledge_id,solution,verification FROM tasks WHERE plan_id=?' + clause, (pid,))
+            shown = self.rows('SELECT id,knowledge_id,solution,verification FROM tasks WHERE plan_id=?' + clause, params)
+            require(day is None or shown, '本计划没有该日已批的作答可补记讲评')
+            self.db.execute('UPDATE tasks SET revealed_on=COALESCE(revealed_on,?) WHERE plan_id=?' + clause, (reveal_day, *params))
+            self.audit('reveal', {'plan_id': pid, 'all_tasks': all_tasks, 'day': reveal_day})
+        return shown
 
     def report(self, day=None):
         day = valid_date(day or today())
@@ -665,7 +734,7 @@ class Ledger:
                     for path in sorted((self.root / folder).rglob('*')):
                         if path.is_file():
                             z.write(path, path.relative_to(self.root))
-                for name in ('config.json', 'learning.py', 'review_runtime.py', 'report_pdf.py', 'mastery.py', 'subject_paths.py', 'setup_learning.py', 'requirements-pdf.txt', 'ROLLING_REVIEW_POLICY.md', 'AGENTS.md', 'README.md', 'REVIEW_POLICY.md', 'COUNT_REVIEW_POLICY.md', 'REPORT_POLICY.md', 'ASSESSMENT_POLICY.md', 'SUBJECT_REQUIREMENTS.md', '.gitignore'):
+                for name in ('config.json', 'learning.py', 'review_runtime.py', 'report_pdf.py', 'mastery.py', 'subject_paths.py', 'memory_model.py', 'memory_service.py', 'MEMORY_POLICY.md', 'setup_learning.py', 'requirements-pdf.txt', 'ROLLING_REVIEW_POLICY.md', 'AGENTS.md', 'README.md', 'REVIEW_POLICY.md', 'COUNT_REVIEW_POLICY.md', 'REPORT_POLICY.md', 'ASSESSMENT_POLICY.md', 'SUBJECT_REQUIREMENTS.md', '.gitignore'):
                     if (self.root / name).exists():
                         z.write(self.root / name, name)
         finally:
@@ -682,6 +751,15 @@ def main():
     for name in ('stats', 'report'):
         p = sub.add_parser(name)
         p.add_argument('--date')
+    p = sub.add_parser('memory-context')
+    p.add_argument('--subject',required=True)
+    p.add_argument('--id',type=int,nargs='+',help='只读取这些知识点的建模记录')
+    p = sub.add_parser('memory-apply')
+    p.add_argument('json_file',type=Path)
+    p = sub.add_parser('memory-status')
+    p.add_argument('--subject')
+    p.add_argument('--id',type=int)
+    p.add_argument('--date')
     p = sub.add_parser('show')
     p.add_argument('--subject', required=True)
     p.add_argument('--id', type=int)
@@ -700,11 +778,14 @@ def main():
     p.add_argument('--subject')
     p.add_argument('--batch', type=int, default=0)
     p.add_argument('--lookahead', type=int, choices=(0,1,2), default=0)
+    p = sub.add_parser('issue-window')
+    p.add_argument('ids', type=int, nargs='+')
     for name in ('plan-show', 'reveal', 'issue'):
         p = sub.add_parser(name)
         p.add_argument('id', type=int)
         if name == 'reveal':
             p.add_argument('--all', action='store_true', help='主动提前展示全部解析，之后原题只算订正')
+            p.add_argument('--date', help='补记该学习日已批且当日已讲评的题目（YYYY-MM-DD）')
     for name in ('publish', 'resolve', 'amend-attempt'):
         p = sub.add_parser(name)
         p.add_argument('id', type=int)
@@ -721,6 +802,9 @@ def main():
         elif cmd == 'relocate-subject-paths': result = ledger.relocate_subject_paths()
         elif cmd == 'archive-ready': result = ledger.archive_due()
         elif cmd == 'import': result = ledger.ingest(payload, args.date)
+        elif cmd == 'memory-context': result = ledger.memory_context(args.subject,args.id)
+        elif cmd == 'memory-apply': result = ledger.apply_memory(payload)
+        elif cmd == 'memory-status': result = ledger.memory_status(args.subject,args.id,args.date)
         elif cmd == 'stats': result = ledger.stats(args.date)
         elif cmd == 'show': result = ledger.detail(args.subject, args.id)
         elif cmd == 'pdf-report':
@@ -735,6 +819,7 @@ def main():
             result = ledger.plan(args.slot, args.date, args.subject, args.batch, args.lookahead)
             ledger.render(result['id'])
         elif cmd == 'plan-show': result = ledger.get_plan(args.id)
+        elif cmd == 'issue-window': result = ledger.issue_window(args.ids)
         elif cmd == 'issue': result = ledger.issue(args.id)
         elif cmd == 'publish': result = ledger.publish(args.id, payload['questions'])
         elif cmd == 'grade': result = ledger.grade(payload, args.date)
@@ -742,7 +827,7 @@ def main():
         elif cmd == 'correct': result = ledger.correct(payload)
         elif cmd == 'resolve': result = ledger.resolve(args.id, payload)
         elif cmd == 'amend-attempt': result = ledger.amend_attempt(args.id, payload)
-        elif cmd == 'reveal': result = ledger.reveal(args.id, args.all)
+        elif cmd == 'reveal': result = ledger.reveal(args.id, args.all, args.date)
         elif cmd == 'pending': result = ledger.rows("SELECT * FROM pending WHERE status='open' ORDER BY id")
         elif cmd == 'report': result = ledger.report(args.date)
         elif cmd == 'backup': result = ledger.backup()
